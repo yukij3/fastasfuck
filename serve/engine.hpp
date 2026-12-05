@@ -728,6 +728,7 @@ public:
         PromptCache *cache = nullptr;
         float mtp_margin = 1.5f;  // logit margin (top1 - top2) required to draft MTP token
         int64_t mtp_draft = 1;    // most drafts per verify (the head chained), 1..15
+        bool mtp_prompt_lookup = true;  // greedy-only trigram prompt-lookup drafts in unused verify rows
         bool mtp_escalating_margin = true; // escalate MTP margin with draft depth (slope 0.08 per step)
         float mtp_margin_slope = 0.08f;    // margin increase per draft step in escalating mode
         float mtp_alpha = 0.85f;

@@ -771,6 +771,7 @@ int run_with_arch(const ServerSettings &settings, const std::string &weights, co
     eng_opts.mtp_bias = eff_bias;
     eng_opts.mtp_margin = mtp_margin;
     eng_opts.mtp_draft = mtp_draft;
+    eng_opts.mtp_prompt_lookup = settings.on("mtp-prompt-lookup");
     eng_opts.mtp_escalating_margin = settings.on("mtp-escalating-margin");
     eng_opts.mtp_margin_slope = (float)settings.number("mtp-margin-slope");
     eng_opts.set_mtp_gate_rule(mtp_gate_rule);

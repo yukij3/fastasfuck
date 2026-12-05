@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 namespace strix {
 
@@ -61,6 +62,64 @@ inline float get_verify_cost(int64_t T, const MtpHardwareProfile *prof = nullptr
     }
     return kVerifyLatencyMs[N - 1] + (float)(T - (int64_t)(N - 1)) * 4.3f;
 }
+
+// Prompt-lookup speculative drafting (PLD): a per-request trigram index of the committed token stream. The
+// trigram key packs three vocabulary ids (21 bits each); positions keep only the four most recent occurrences.
+// Lookup never affects correctness: candidates are verified by the target model exactly like MTP drafts.
+class PromptLookupIndex {
+    static constexpr int64_t kTokenLimit = 1ll << 21;
+    struct Positions {
+        int32_t p[4] = {-1, -1, -1, -1};
+        int n = 0;
+    };
+    std::unordered_map<uint64_t, Positions> pos_;
+    int64_t indexed_ = 0;  // trigram start positions of seq indexed so far
+
+    static bool valid(int32_t t) { return t >= 0 && t < kTokenLimit; }
+    static uint64_t key(int32_t a, int32_t b, int32_t c) {
+        return ((uint64_t)a << 42) | ((uint64_t)b << 21) | (uint64_t)c;
+    }
+
+  public:
+    void sync(const std::vector<int32_t> &seq) {
+        const int64_t n = (int64_t)seq.size();
+        while (indexed_ < n - 2) {
+            const int32_t a = seq[(size_t)indexed_], b = seq[(size_t)indexed_ + 1], c = seq[(size_t)indexed_ + 2];
+            if (valid(a) && valid(b) && valid(c)) {
+                Positions &ps = pos_[key(a, b, c)];
+                if (ps.n < 4) {
+                    ps.p[ps.n++] = (int32_t)indexed_;
+                } else {
+                    ps.p[0] = ps.p[1], ps.p[1] = ps.p[2], ps.p[2] = ps.p[3];
+                    ps.p[3] = (int32_t)indexed_;
+                }
+            }
+            ++indexed_;
+        }
+    }
+
+    // Candidates following the most recent prior occurrence of the committed-seq + draft-suffix trigram.
+    // Continuations are read only from committed seq tokens; speculative suffix tokens are never indexed.
+    std::vector<int32_t> candidates(const std::vector<int32_t> &seq, const std::vector<int32_t> &suffix, int room) {
+        std::vector<int32_t> out;
+        if (room <= 0) return out;
+        sync(seq);
+        const int64_t sn = (int64_t)seq.size(), total = sn + (int64_t)suffix.size();
+        if (sn < 4 || total < 4) return out;
+        auto at = [&](int64_t i) { return i < sn ? seq[(size_t)i] : suffix[(size_t)(i - sn)]; };
+        const int32_t a = at(total - 3), b = at(total - 2), c = at(total - 1);
+        if (!valid(a) || !valid(b) || !valid(c)) return out;
+        const auto it = pos_.find(key(a, b, c));
+        if (it == pos_.end()) return out;
+        for (int z = it->second.n - 1; z >= 0 && (int)out.size() < room; --z) {
+            const int64_t p = it->second.p[z];
+            if (p < 0 || p + 3 >= sn) continue;  // needs at least one committed continuation token
+            for (int64_t src = p + 3; src < sn && (int)out.size() < room; ++src) out.push_back(seq[(size_t)src]);
+            if (!out.empty()) break;  // the newest useful occurrence wins
+        }
+        return out;
+    }
+};
 }  // namespace
 
 
@@ -1172,6 +1231,9 @@ void Engine::run(Job &job, Slot &sl) {
     const Options::MtpGateRule active_gate = mtp_cfg.gate_rule;
     GenerationSink &sink = *job.sink;
     GenerationResult res;
+    PromptLookupIndex lookup_index;
+    bool lookup_on = options_.mtp_prompt_lookup && is_greedy;
+    int64_t lookup_proposed = 0, lookup_accepted = 0;
     int64_t generated_counted = 0;  // of res.completion_tokens, already in stats_.generated_tokens (per decode step)
     int64_t forwards_counted = 0;   // of res.decode_forwards, already in stats_.mtp_verify_steps (per decode step)
     const double t_start = now_s();
@@ -1469,6 +1531,7 @@ void Engine::run(Job &job, Slot &sl) {
                                           end == P ? masks_for({}) : nullptr);
             }
             sl.seq.insert(sl.seq.end(), prompt.begin() + pos, prompt.begin() + end);
+            if (lookup_on) lookup_index.sync(sl.seq);  // index construction overlaps the GPU prefill forwards
             {  // per chunk, so /metrics' prefill counter moves during a long prefill (tools/strix_rate.py)
                 std::lock_guard<std::mutex> lock(mu_);
                 stats_.prefill_tokens += end - pos;
@@ -1623,6 +1686,8 @@ void Engine::run(Job &job, Slot &sl) {
         std::vector<Sampler::TruncDist> q_store((size_t)std::max<int64_t>(1, mtp_cfg.draft));
         std::vector<LmBackend::MtpDraftCands> draft_cands_store;
         if (leviathan) draft_cands_store.resize((size_t)std::max<int64_t>(1, mtp_cfg.draft));
+        // Prompt-lookup drafts use rows left unused by the MTP chain. Greedy only: at T > 0 Leviathan needs a
+        // draft distribution q for exact speculative sampling, which a host n-gram lookup does not have.
         for (;;) {
             if (sink.cancelled()) {
                 reason = "cancelled";
@@ -1885,9 +1950,36 @@ void Engine::run(Job &job, Slot &sl) {
                     // Verify's batch wait and GPU forward provide ample window to hide the final draft token's PLE lookup.
                     sl.be->prefetch_ple(ids, (int64_t)ids.size() - 1);
                 }
+                // Fill rows the MTP chain deliberately left unused with exact-copy prompt-lookup candidates.
+                // They never displace an MTP draft and never expand the verify budget: room is capped by `steps`,
+                // the same row budget the chain was allowed to use. Incorrect candidates simply reject at verify;
+                // correct ones are especially common in input-grounded agentic editing and repeated tool/json text.
+                const int64_t mtp_k = (int64_t)ids.size() - 1;
+                int64_t lookup_start = -1;
+                if (lookup_on) {
+                    const int64_t drafted = mtp_k;
+                    const int room = (int)std::min<int64_t>(steps - drafted, 8);
+                    std::vector<int32_t> extra = lookup_index.candidates(sl.seq, ids, room);
+                    if (!extra.empty()) {
+                        lookup_start = (int64_t)ids.size();
+                        for (int32_t d : extra) {
+                            if ((int64_t)ids.size() - 1 >= steps) break;
+                            if (d < 0 || d >= (int32_t)tok_.size()) break;  // never feed cache-key/image matcher rows
+                            if (d == im_end_ || d == eot_) break;
+                            if (d == call_begin_ && options_.think_close_on_call && parser.in_reasoning()) break;
+                            if (so) {
+                                if (!so->allows(draft_at, d)) break;
+                                draft_at = so->after(draft_at, d);
+                            }
+                            ids.push_back(d);
+                            sl.be->prefetch_ple(ids, (int64_t)ids.size() - 1);
+                        }
+                        if ((int64_t)ids.size() == lookup_start) lookup_start = -1;
+                    }
+                }
                 const int64_t k = (int64_t)ids.size() - 1;
                 if (k > 0) {
-                    res.mtp_drafted_tokens += k;
+                    res.mtp_drafted_tokens += mtp_k;  // lookup drafts are not counted as head drafts
                     ++res.decode_forwards;
                     const auto t_v0 = std::chrono::steady_clock::now();
                     LogitRows ml = sl.be->forward_verify_rows(
@@ -1944,8 +2036,22 @@ void Engine::run(Job &job, Slot &sl) {
 
                     // Renewal-Reward EMA & OnlineMtpLut update after MTP verify round:
                     const int64_t acc = j;
+                    if (lookup_start > 0 && acc >= lookup_start - 1) {
+                        // Rejection/termination at position acc means at most acc + 1 draft positions were actually
+                        // tested. Only lookup positions are counted; unreached candidates are free and not evidence.
+                        const int64_t first = lookup_start - 1;  // draft positions before the first lookup candidate
+                        const int64_t tested = std::max<int64_t>(0, std::min(k, acc + 1) - first);
+                        const int64_t accepted = std::max<int64_t>(0, std::min(acc, k) - first);
+                        lookup_proposed += tested, lookup_accepted += accepted;
+                        res.mtp_accepted_tokens -= accepted;  // keep the MTP head's acceptance metric uncontaminated
+                        if (lookup_proposed >= 32 && lookup_accepted * 5 < lookup_proposed) {
+                            lookup_on = false;  // below 20% token acceptance the extra verify rows are not worth it
+                            slog_row(LogLevel::Debug, "mtp", "prompt-lookup disabled for this request: %lld/%lld tokens accepted",
+                                     (long long)lookup_accepted, (long long)lookup_proposed);
+                        }
+                    }
                     if (is_auto_lut && lut_obs_n > 0) {
-                        active_lut.update(mtp_regime, lut_obs, lut_obs_n, static_cast<int>(acc), ended || cut);
+                        active_lut.update(mtp_regime, lut_obs, lut_obs_n, static_cast<int>(std::min(acc, mtp_k)), ended || cut);
                     }
                     const float decay = mtp_cfg.ema_decay;
                     const float round_T = get_verify_cost(k + 1, &mtp_cfg.hw_profile, true) + (float)k * draft_step_ms;

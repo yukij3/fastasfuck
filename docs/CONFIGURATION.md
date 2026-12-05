@@ -105,6 +105,7 @@ The engine **never silently ignores unknown or invalid configuration options**. 
 | :--- | :---: | :---: | :---: | :--- |
 | `mtp` | `OnOff` | `on`, `off` | `on` | Enables hardware speculative decoding via the decoupled MTP draft head. |
 | `mtp-draft` | `Int` | `1` to `16` | `7` | Maximum speculative chain length per verification pass (up to 7 candidate tokens). |
+| `mtp-prompt-lookup` | `OnOff` | `on`, `off` | `on` | Greedy-only prompt-lookup trigram drafts placed in verify rows left unused by the MTP chain. Exact verified decoding; disabled automatically for a request when measured acceptance is below 20%. |
 | `mtp-margin` | `Number` | `0.0` to `100.0` | `1.5` | Base logit margin between top-1 and top-2 candidates under greedy decoding (T = 0). Candidate is drafted only if logit_1 - logit_2 >= margin. |
 | `mtp-escalating-margin` | `OnOff` | `on`, `off` | `on` | Increases margin threshold with each successive step in the draft chain to suppress tail hallucinations. |
 | `mtp-margin-slope` | `Number` | `0.0` to `1.0` | `0.08` | Margin increase per draft step: margin_k = margin_0 + k * slope. |
@@ -226,6 +227,7 @@ attention-precision = fast
 # --- MTP Speculative Drafting ---
 mtp = on
 mtp-draft = 7
+mtp-prompt-lookup = on
 mtp-margin = 1.5
 mtp-escalating-margin = on
 mtp-margin-slope = 0.08
@@ -310,6 +312,7 @@ attention-precision = fast
 # --- MTP Speculative Drafting ---
 mtp = on
 mtp-draft = 7
+mtp-prompt-lookup = on
 mtp-margin = 1.5
 mtp-escalating-margin = on
 mtp-margin-slope = 0.08
