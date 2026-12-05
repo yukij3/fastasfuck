@@ -279,6 +279,42 @@ __device__ inline float q4_row_partial(const uint8_t *qrow, const uint16_t *srow
     return acc;
 }
 
+// Gate and up row partials of one SwiGLU input column, sharing the activation chunk load and its BF16-to-F32
+// expansion. The two accumulators keep exactly q4_row_partial's per-row operation order (the chunks ascend in the
+// same outer loop, codes ascend inside it); only the independent gate/up chains are interleaved, so the result is
+// bit-identical while halving the x load/decode work of the decode-time expert gather.
+template <typename T, int G, int HB = 0>
+__device__ inline void q4_row_pair_partial(const uint8_t *qgrow, const uint16_t *sgrow, const uint16_t *mgrow,
+                                           const uint8_t *qurow, const uint16_t *surow, const uint16_t *murow,
+                                           const T *xrow, int64_t chunks, int ks, int KS, int lane, int64_t K,
+                                           float &acc_g, float &acc_u) {
+    acc_g = 0.f, acc_u = 0.f;
+    for (int64_t c = (int64_t)ks * warpSize + lane; c < chunks; c += (int64_t)KS * warpSize) {
+        const uint4 packed_g = reinterpret_cast<const uint4 *>(qgrow)[c];
+        const uint4 packed_u = reinterpret_cast<const uint4 *>(qurow)[c];
+        const uint32_t words_g[4] = {packed_g.x, packed_g.y, packed_g.z, packed_g.w};
+        const uint32_t words_u[4] = {packed_u.x, packed_u.y, packed_u.z, packed_u.w};
+        const QHigh32<HB> hb_g = QHigh32<HB>::load(qgrow, K, c * kChunk);
+        const QHigh32<HB> hb_u = QHigh32<HB>::load(qurow, K, c * kChunk);
+        const float sg = bf16_bits_to_f32(sgrow[c * kChunk / G]);
+        const float mg = bf16_bits_to_f32(mgrow[c * kChunk / G]);
+        const float su = bf16_bits_to_f32(surow[c * kChunk / G]);
+        const float mu = bf16_bits_to_f32(murow[c * kChunk / G]);
+        float xv[kChunk];
+        load_x32(xrow, c * kChunk, xv);
+        float dot_g = 0.f, dot_u = 0.f, xsum = 0.f;
+#pragma unroll
+        for (int i = 0; i < kChunk; ++i) {
+            const float x = xv[i];
+            dot_g = fmaf(x, (float)(((words_g[i / 8] >> (4 * (i % 8))) & 0xFu) | hb_g.at(i)), dot_g);
+            dot_u = fmaf(x, (float)(((words_u[i / 8] >> (4 * (i % 8))) & 0xFu) | hb_u.at(i)), dot_u);
+            xsum += x;
+        }
+        acc_g = fmaf(sg, dot_g, fmaf(mg, xsum, acc_g));
+        acc_u = fmaf(su, dot_u, fmaf(mu, xsum, acc_u));
+    }
+}
+
 // Wave-reduce each lane's partial, then combine the KS waves of a row in
 // LDS; returns the row total on lane 0 of the row's first wave (ks == 0).
 __device__ inline float reduce_row(float v, float *part, int wave, int ks, int KS) {
@@ -341,10 +377,9 @@ __global__ void __launch_bounds__(kThreads)
     if (ok && j < I) {  // no early return: every wave reaches reduce_row's barrier
         const T *xr = x + (int64_t)blockIdx.z * K;
         const int64_t rg = (int64_t)id * N + j, ru = rg + I;
-        vg = q4_row_partial<T, G, HB>(q + rg * qsplit_row_bytes<HB>(K), scale + rg * (K / G), minv + rg * (K / G), xr,
-                                      K / kChunk, ks, KS, lane, K);
-        vu = q4_row_partial<T, G, HB>(q + ru * qsplit_row_bytes<HB>(K), scale + ru * (K / G), minv + ru * (K / G), xr,
-                                      K / kChunk, ks, KS, lane, K);
+        q4_row_pair_partial<T, G, HB>(q + rg * qsplit_row_bytes<HB>(K), scale + rg * (K / G), minv + rg * (K / G),
+                                      q + ru * qsplit_row_bytes<HB>(K), scale + ru * (K / G), minv + ru * (K / G),
+                                      xr, K / kChunk, ks, KS, lane, K, vg, vu);
     }
     vg = reduce_row(vg, part_g, wave, ks, KS);
     vu = reduce_row(vu, part_u, wave, ks, KS);
@@ -399,6 +434,82 @@ __global__ void __launch_bounds__(kThreads)
             for (int64_t a = 0; a < A; ++a)
                 if (!expert_id_ok(ids[m * A + a], E, err, m * A + a)) break;
         store(y, m * N + n, ok ? acc : __int_as_float(0x7fc00000));
+    }
+}
+
+// Two-output-row variant of the decode combine. The down projection's h rows are independent of the output row,
+// so neighboring output rows can share each flattened chunk's activation load/expansion and coefficient load. Every
+// output row keeps the exact accumulation order of linear_q4_experts_combine_kernel (the flattened expert/chunk
+// loop is unchanged and each row's dot products still ascend inside the chunk); the row chains are only
+// interleaved, making the rewrite bit-identical while removing half of the repeated h decode work.
+template <typename T, int G, int HB>
+__global__ void __launch_bounds__(kThreads)
+    linear_q4_experts_combine2_kernel(const T *h, const uint8_t *q, const uint16_t *scale, const uint16_t *minv,
+                                      const int32_t *ids, const float *coef, int64_t E, int64_t A, T *y, int64_t N,
+                                      int64_t K, int KS, uint32_t *err) {
+    __shared__ float part[kThreads / 32][2];
+    const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize, ks = wave % KS;
+    const int64_t row_pair = (int64_t)blockIdx.x * (blockDim.x / warpSize / KS) + wave / KS;
+    const int64_t n0 = row_pair * 2;
+    const int rows = (int)((N - n0) < 2 ? (N - n0) : 2);
+    const int64_t m = blockIdx.y;
+    const uint32_t kc = (uint32_t)(K / kChunk);
+    bool ok = true;
+    for (int64_t a = 0; a < A; ++a) ok = ok && ids[m * A + a] >= 0 && ids[m * A + a] < E;
+    float acc0 = 0.f, acc1 = 0.f;
+    if (ok && rows > 0) {
+        for (uint32_t c = (uint32_t)(ks * warpSize + lane); c < (uint32_t)A * kc; c += (uint32_t)(KS * warpSize)) {
+            const uint32_t a = c / kc, cc = c % kc;
+            const float cf = coef[m * A + a];
+            float xv[kChunk];
+            load_x32(h, (m * A + a) * K + (int64_t)cc * kChunk, xv);
+
+            const int64_t row0 = (int64_t)ids[m * A + a] * N + n0;
+            const uint8_t *qrow0 = q + row0 * qsplit_row_bytes<HB>(K);
+            const uint4 packed0 = reinterpret_cast<const uint4 *>(qrow0)[cc];
+            const uint32_t words0[4] = {packed0.x, packed0.y, packed0.z, packed0.w};
+            const QHigh32<HB> hb0 = QHigh32<HB>::load(qrow0, K, (int64_t)cc * kChunk);
+            const float s0 = bf16_bits_to_f32(scale[row0 * (K / G) + (int64_t)cc * kChunk / G]);
+            const float mn0 = bf16_bits_to_f32(minv[row0 * (K / G) + (int64_t)cc * kChunk / G]);
+            const int64_t row1 = row0 + (rows > 1 ? 1 : 0);
+            const uint8_t *qrow1 = q + row1 * qsplit_row_bytes<HB>(K);
+            const uint4 packed1 = rows > 1 ? reinterpret_cast<const uint4 *>(qrow1)[cc] : uint4{};
+            const uint32_t words1[4] = {packed1.x, packed1.y, packed1.z, packed1.w};
+            QHigh32<HB> hb1;
+            if (rows > 1) hb1 = QHigh32<HB>::load(qrow1, K, (int64_t)cc * kChunk);
+            const float s1 = rows > 1 ? bf16_bits_to_f32(scale[row1 * (K / G) + (int64_t)cc * kChunk / G]) : 0.f;
+            const float mn1 = rows > 1 ? bf16_bits_to_f32(minv[row1 * (K / G) + (int64_t)cc * kChunk / G]) : 0.f;
+            float dot0 = 0.f, dot1 = 0.f, xsum = 0.f;
+#pragma unroll
+            for (int i = 0; i < kChunk; ++i) {
+                const float x = xv[i];
+                dot0 = fmaf(x, (float)(((words0[i / 8] >> (4 * (i % 8))) & 0xFu) | hb0.at(i)), dot0);
+                if (rows > 1)
+                    dot1 = fmaf(x, (float)(((words1[i / 8] >> (4 * (i % 8))) & 0xFu) | hb1.at(i)), dot1);
+                xsum += x;
+            }
+            acc0 = fmaf(cf, fmaf(s0, dot0, mn0 * xsum), acc0);
+            if (rows > 1) acc1 = fmaf(cf, fmaf(s1, dot1, mn1 * xsum), acc1);
+        }
+    }
+    for (int off = warpSize / 2; off > 0; off >>= 1) {
+        acc0 += __shfl_xor(acc0, off);
+        acc1 += __shfl_xor(acc1, off);
+    }
+    if (KS != 1) {
+        if (lane == 0) part[wave][0] = acc0, part[wave][1] = acc1;
+        __syncthreads();
+        if (ks == 0) {
+            acc0 = 0.f, acc1 = 0.f;
+            for (int i = 0; i < KS; ++i) acc0 += part[wave + i][0], acc1 += part[wave + i][1];
+        }
+    }
+    if (lane == 0 && ks == 0 && rows > 0) {
+        if (!ok && n0 == 0)
+            for (int64_t a = 0; a < A; ++a)
+                if (!expert_id_ok(ids[m * A + a], E, err, m * A + a)) break;
+        store(y, m * N + n0, ok ? acc0 : __int_as_float(0x7fc00000));
+        if (rows > 1) store(y, m * N + n0 + 1, ok ? acc1 : __int_as_float(0x7fc00000));
     }
 }
 
@@ -464,7 +575,8 @@ void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t 
     // combine walks its A*K reduction as one 32-bit chunk index (the kernel's kc).
     STRIX_CHECK(!combine || A * (w.K / kChunk) <= (int64_t)UINT32_MAX, "linear_q4 experts combine: A = ", A,
                 " x K / ", kChunk, " = ", A * (w.K / kChunk), " chunks, expected < 2^32 (a 32-bit index)");
-    const int64_t out_rows = swiglu ? N / 2 : N;  // swiglu: a wave per (gate, up) row pair
+    // swiglu: a wave per (gate, up) row pair; combine: a wave per two output rows sharing their h chunk.
+    const int64_t out_rows = swiglu ? N / 2 : combine ? (N + 1) / 2 : N;
     const unsigned bx = (unsigned)((out_rows + rows_per_block - 1) / rows_per_block);
     dim3 block(kThreads);
 #define STRIX_Q4_EXPERTS(G)                                                                                         \
@@ -472,7 +584,7 @@ void launch_experts(const T *x, const Q4DeviceView &w, int64_t E, const int32_t 
         linear_q4_experts_gather_swiglu_kernel<T, G, HB><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>( \
             x, w.q, w.scale, w.minv, ids, E, A, y, N, w.K, KS, err);                                                \
     else if (combine)                                                                                               \
-        linear_q4_experts_combine_kernel<T, G, HB><<<dim3(bx, (unsigned)M), block, 0, stream>>>(                    \
+        linear_q4_experts_combine2_kernel<T, G, HB><<<dim3(bx, (unsigned)M), block, 0, stream>>>(                   \
             x, w.q, w.scale, w.minv, ids, coef, E, A, y, N, w.K, KS, err);                                          \
     else                                                                                                            \
         linear_q4_experts_gather_kernel<T, G, HB><<<dim3(bx, (unsigned)A, (unsigned)M), block, 0, stream>>>(        \
