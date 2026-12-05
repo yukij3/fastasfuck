@@ -1907,9 +1907,10 @@ void Engine::run(Job &job, Slot &sl) {
                     // A <tool_call> drafted inside the think block might need the think close fed ahead of it: no draft.
                     if (d == call_begin_ && options_.think_close_on_call && parser.in_reasoning()) break;
                     // A draft the response format refuses would be rejected anyway: don't verify it.
+                    StructuredOutput::Cursor draft_next = draft_at;
                     if (so) {
                         if (!so->allows(draft_at, d)) break;
-                        draft_at = so->after(draft_at, d);
+                        draft_next = so->after(draft_at, d);
                     }
 
                     if (active_gate == Options::MtpGateRule::Cost) {
@@ -1930,6 +1931,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
 
                         ids.push_back(d);
+                        draft_at = draft_next;
                         if (lut_obs_n < (size_t)kMtpMaxDraft) {
                             lut_obs[lut_obs_n++] = {static_cast<int>(step), lut_bin};
                         }
@@ -1942,6 +1944,7 @@ void Engine::run(Job &job, Slot &sl) {
                         }
                         if (delta_logits < required_margin) break;
                         ids.push_back(d);
+                        draft_at = draft_next;
                         if (is_auto_lut && lut_obs_n < (size_t)kMtpMaxDraft) {
                             lut_obs[lut_obs_n++] = {static_cast<int>(step), lut_bin};
                         }
@@ -1956,7 +1959,8 @@ void Engine::run(Job &job, Slot &sl) {
                 // correct ones are especially common in input-grounded agentic editing and repeated tool/json text.
                 const int64_t mtp_k = (int64_t)ids.size() - 1;
                 int64_t lookup_start = -1;
-                if (lookup_on) {
+                const bool nudge_due = options_.think_nudge && parser.in_reasoning() && watch.due();
+                if (lookup_on && !nudge_due) {
                     const int64_t drafted = mtp_k;
                     const int room = (int)std::min<int64_t>(steps - drafted, 8);
                     std::vector<int32_t> extra = lookup_index.candidates(sl.seq, ids, room);
@@ -2054,7 +2058,7 @@ void Engine::run(Job &job, Slot &sl) {
                         active_lut.update(mtp_regime, lut_obs, lut_obs_n, static_cast<int>(std::min(acc, mtp_k)), ended || cut);
                     }
                     const float decay = mtp_cfg.ema_decay;
-                    const float round_T = get_verify_cost(k + 1, &mtp_cfg.hw_profile, true) + (float)k * draft_step_ms;
+                    const float round_T = get_verify_cost(k + 1, &mtp_cfg.hw_profile, true) + (float)mtp_k * draft_step_ms;
                     const float round_E = 1.0f + (float)acc;
                     ema_T = (1.0f - decay) * ema_T + decay * round_T;
                     ema_E = (1.0f - decay) * ema_E + decay * round_E;
