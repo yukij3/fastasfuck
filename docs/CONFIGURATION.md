@@ -63,7 +63,29 @@ The engine **never silently ignores unknown or invalid configuration options**. 
 | `model-aliases` | `TextOrOff` | Comma-separated strings, `off` | `off` | Additional model aliases for `/v1/models` to ensure client compatibility (e.g. `gpt-4o,qwen-turbo`). |
 | `api-key` | `TextOrOff` | Secret token string, `off` | `off` | Optional Bearer API key required for client requests. `off` disables authentication. |
 | `request-read-timeout-s` | `Int` | `1` to `3600` | `30` | Maximum socket idle time (seconds) while request body is streaming before aborting with HTTP 408. |
-| `log-level` | `Text` | `error`, `warn`, `info`, `debug` | `info` | Logging verbosity: `error`, `warn`, `info` (per-request summary and startup), or `debug` (full MTP/PLE/cache row traces). |
+| `log-level` | `Text` | `error`, `warn`, `info`, `debug` | `info` | Logging verbosity: `error`, `warn`, `info` (startup summary, the settings that differ from their defaults, and one `start` + one `done` line per request), or `debug` (adds every setting, the memory breakdown, and each request's routing / resume / sampling / MTP / suffix / PLE / cache detail lines). See 2.2.1. |
+| `log-format` | `Text` | `text`, `json` | `text` | Log line format: `text` (under systemd the journal's `<N>` priority prefix; run by hand a timestamp and an `INF`/`WRN`/`ERR`/`DBG` tag, colored on a terminal unless `NO_COLOR` is set) or `json` (one object per line for log aggregators). See 2.2.1. |
+
+#### 2.2.1 Log Lines
+
+Every line about a request carries `req=<id> slot=<n>` (`slot=-` before the request has a slot: `queued`, `wait`, `failed`), so the lines of concurrent requests on several slots read apart. At `info`, a request is two lines:
+
+```text
+2026-12-06 14:03:11.123 INF req=12 slot=1 start   POST /v1/chat/completions stream=1 prompt=3379 cached=0 max=1024 T=0
+2026-12-06 14:03:17.807 INF req=12 slot=1 done    stop total=6.68s ttft=1.27s prefill=2669t/s gen=464tok@85.5t/s mtp=78.4%
+```
+
+`done` also shows `queue=` (when it waited), `think=` (reasoning tokens), `calls=` (tool calls) and `err=` (a failed request: an `ERR` line; a cancelled one is `WRN`). `prefill=` is shown for prefills of 1,024 new tokens or more. At `debug`, the same request adds `request` (client, body size, model, messages, tools, thinking, sampling, format, images), `slot` (why the dispatcher picked that slot, including size-aware LRU eviction), `resume`, `prefill`, `mtp`, `suffix`, `ple`, `guard` and `cache` lines, all prefixed `req=12 slot=1`.
+
+Under systemd (stderr connected to the journal), lines start with the syslog priority `<N>` instead of a timestamp and tag: journald keeps its own timestamp, `journalctl -p info` hides debug lines, and errors / warnings are colored by journalctl.
+
+With `log-format = json`, each line is one JSON object (`<N>` still precedes it under systemd, so `MESSAGE` is the bare object):
+
+```json
+{"ts":"2026-12-06T14:03:17.807+01:00","level":"info","req":12,"slot":1,"event":"done","finish":"stop","total_s":6.68,"ttft_s":1.27,"prefill_tps":2669,"gen_tok":464,"gen_tps":85.5,"mtp_pct":78.4}
+```
+
+`req` / `slot` / `event` are present only when the line has them (`"slot":null` before a slot is assigned); a numeric field's unit is in its key (`_s`, `_tps`, `_pct`, `_kb`); prose lines carry `"msg"`. One request's lines: `tools/reqlog.sh <id>` (the journal of the `fastasfuck-server` user unit; `FAF_UNIT` names another, `FAF_LOG=<file>` or `< file` reads a log file), for either format.
 
 ---
 
@@ -465,6 +487,6 @@ Agentic coding turns re-emit long spans that already sit in the context: file co
 **Calibration:** the solo verify grid now spans 1–12 rows, which covers suffix chains up to `suffix-draft-max = 10
 suffix-min-match = 4`. The calibration cache key gained `+solo12`, so existing `mtp_calib_cache.json` profiles recalibrate once.
 
-**Metrics:** per response, `strix.suffix_rounds`, `strix.suffix_drafted_tokens` and `strix.suffix_accepted_tokens`. Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` row reports the same counts.
+**Metrics:** per response, `strix.suffix_rounds`, `strix.suffix_drafted_tokens` and `strix.suffix_accepted_tokens`. Suffix tokens are also counted in `mtp_drafted_tokens` and `mtp_accepted_tokens`. The request log's debug `suffix` line reports the same counts.
 
 **A/B:** run the same suite with `suffix-draft = off` and `suffix-draft = on`. For greedy (P1–P6, `prompt-cache = off`), the SHA-256 set must stay identical. Copy-heavy agent turns (editing a file that is in the context, multi-turn tool loops) are where the gain shows; on fresh prose the suffix path rarely engages and the decode loop runs as before.
