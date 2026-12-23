@@ -203,7 +203,7 @@ private:
     std::vector<int> concurrent_;           // per-seq active run_concurrent calls (awaited by reset)
     int concurrent_total_ = 0;              // total active across all seqs (awaited by whole reset)
 
-    static constexpr int kMaxBuckets = 8;
+    static constexpr int kMaxBuckets = 16;  // the most total-slots allows
     struct MtpBucket {
         float ema_round_gpu_ms = 45.0f;
         float ema_slot_E = 2.0f;

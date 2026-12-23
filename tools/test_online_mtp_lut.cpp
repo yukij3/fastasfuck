@@ -3,6 +3,8 @@
 #include "serve/seq_backend.hpp"
 #include "tools/test_support.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -120,6 +122,7 @@ public:
     std::string describe() const override { return "mock"; }
     bool has_mtp() const override { return true; }
     int n_seqs() const override { return n_; }
+    int64_t max_verify_rows() const override { return 64; }
 
     std::vector<float> forward_mtp(int32_t token_id, int64_t step) override {
         (void)token_id, (void)step;
@@ -146,6 +149,7 @@ public:
     }
     std::vector<LogitRows> verify_batch(const std::vector<VerifyRun> &runs, bool cands, int64_t n_valid) override {
         (void)cands, (void)n_valid;
+        most_runs = std::max(most_runs.load(), runs.size());
         if (verify_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(verify_sleep_ms));
         std::vector<LogitRows> out;
         out.reserve(runs.size());
@@ -161,6 +165,7 @@ public:
 
     int sleep_ms = 0;
     int verify_sleep_ms = 0;
+    std::atomic<size_t> most_runs{0};  // in one verify batch
 
 private:
     int n_ = 1;
@@ -254,7 +259,31 @@ void test_gpu_arbiter_zero_wait_and_buckets() {
         arb.set_decoding(0, false);
     }
 
-    // 3. Verify flat-tail p_top1(inv_T) sensitivity in LmBackend fallback
+    // 3. 16 slots decoding: the time per token counts all of them. Requests of two kinds never share a batch, so none
+    // has 16 runs: the largest batches measured (8 runs) answer then, not the solo bucket.
+    for (const size_t per_batch : {16, 8}) {
+        MockLmBackend be(16);
+        GpuArbiter arb(be);
+        const auto round = [&](int s) {
+            (void)arb.verify(s, {s, {1, 2}, nullptr}, /*cands=*/per_batch == 8 && s % 2 == 1, 16);
+            arb.run(s, GpuArbiter::Kind::Resolve, [&] { be.keep_verify(s, 2, -1); });
+            arb.report_slot_acceptance(s, 1);
+        };
+        arb.set_decoding(0, true);
+        round(0);  // solo, no GPU time
+        be.verify_sleep_ms = 40;
+        for (int s = 1; s < 16; ++s) arb.set_decoding(s, true);
+        std::vector<std::thread> ths;
+        for (int s = 0; s < 16; ++s)
+            ths.emplace_back([&, s] { for (int r = 0; r < 100 && be.most_runs < per_batch; ++r) round(s); });
+        for (auto &t : ths) t.join();
+        FAF_CHECK(be.most_runs == per_batch, "expected a batch of ", per_batch, " runs, got ", be.most_runs.load());
+        const float ms = arb.ema_round_gpu_ms(), tau = arb.cluster_tau();
+        FAF_CHECK(ms > 35.0f && std::fabs(tau * (float)per_batch - ms) < 0.01f * ms, "16 slots, batches of ", per_batch,
+                    ": tau ", tau, " ms per token for rounds of ", ms, " ms, expected ", ms / (float)per_batch);
+    }
+
+    // 4. Verify flat-tail p_top1(inv_T) sensitivity in LmBackend fallback
     {
         MockLmBackend be(1);
         const Top2 t_hot = be.faf::LmBackend::forward_mtp_top2(0, 0, int64_t{0}, 1.0f);

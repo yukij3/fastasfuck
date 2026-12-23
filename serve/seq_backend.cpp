@@ -801,17 +801,12 @@ void GpuArbiter::set_hw_profile(const MtpHardwareProfile *prof) {
 
 const GpuArbiter::MtpBucket &GpuArbiter::read_bucket_locked(int requested_b, int &eff_b) const {
     const int b = std::clamp(requested_b, 1, kMaxBuckets);
-    const MtpBucket &bk = buckets_[(size_t)b];
-    if (bk.verify_rounds > 0) {
-        eff_b = b;
-        return bk;
-    }
-    if (buckets_[1].verify_rounds > 0) {
-        eff_b = 1;
-        return buckets_[1];
-    }
+    // The nearest concurrency measured, from b down: a batch of all b slots may never form (run_batch keeps requests
+    // that need other row kinds apart).
+    for (eff_b = b; eff_b >= 1; --eff_b)
+        if (buckets_[(size_t)eff_b].verify_rounds > 0) return buckets_[(size_t)eff_b];
     eff_b = b;
-    return bk;
+    return buckets_[(size_t)b];
 }
 
 float GpuArbiter::cluster_tau() const {
